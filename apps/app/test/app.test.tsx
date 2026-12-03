@@ -171,6 +171,55 @@ describe('the app (W3)', () => {
     expect(api.calls.find((c) => c.path === '/v1/recover/code')?.body).toMatchObject({ identifier: 'ama', code: 'ABCD-EFGH' });
   });
 
+  it('finishes sign-up on World, never on a missing page', async () => {
+    const api = fakeApi();
+    api.newAccount = true;
+    api.signedIn = true;
+    api.user.username = null;
+    const device = fakeDevice(api, { path: '/welcome', prefs: { yuh_lang: 'en', yuh_country: 'NG' } });
+    render(<App platform={device} />);
+    const next = async () => {
+      await act(async () => fireEvent.click(screen.getAllByTestId('signup-next').at(-1)!));
+    };
+    await screen.findByText('Set up your account');
+    await next();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Day' }), { target: { value: '4' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Month' }), { target: { value: '7' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Year' }), { target: { value: '1996' } });
+    await next();
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Your real name' }), { target: { value: 'Chiamaka Okafor' } });
+    await next();
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Your username' }), { target: { value: 'chiamaka.o' } });
+    await screen.findByText(/chiamaka\.o is free/, undefined, { timeout: 3000 });
+    await next();
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Name people see' }), { target: { value: 'Chiamaka' } });
+    await next();
+    await act(async () => fireEvent.click(await screen.findByTestId('safe-later')));
+    fireEvent.change(await screen.findByLabelText('New password'), { target: { value: 'river lantern copper meadow' } });
+    await act(async () => fireEvent.click(screen.getAllByTestId('signup-password-save').at(-1)!));
+    await act(async () => fireEvent.click(await screen.findByRole('checkbox', { name: "I've saved them somewhere safe" })));
+    await next();
+    await act(async () => fireEvent.click(await screen.findByRole('checkbox', { name: 'I agree to the Community Guidelines and Terms' })));
+    await act(async () => fireEvent.click(screen.getAllByTestId('signup-create').at(-1)!));
+    await screen.findByTestId('tab-bar');
+    expect(device.pathNow).toBe('/world');
+    expect(screen.queryByText(/can't find that page/i)).toBeNull();
+  });
+
+  it("comes back from Can't sign in? on World, never on the sign-in-only address", async () => {
+    const api = fakeApi();
+    const device = fakeDevice(api, { path: '/recover', prefs: { yuh_lang: 'en' } });
+    render(<App platform={device} />);
+    await screen.findByTestId('recover');
+    fireEvent.click(screen.getByRole('radio', { name: /A backup code or my recovery code/ }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'Email, phone number or username' }), { target: { value: 'ama' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'Backup or recovery code' }), { target: { value: 'ABCD-EFGH' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByTestId('tab-bar');
+    expect(device.pathNow).toBe('/world');
+    expect(screen.queryByText(/can't find that page/i)).toBeNull();
+  });
+
   it('sends a new account to set up first, before the tabs', async () => {
     const api = fakeApi();
     api.newAccount = true;

@@ -176,6 +176,14 @@ export function fakeApi(): FakeApi {
         api.signedIn = false;
         return json(200, { ok: true });
       }
+      if (p === '/v1/me/signup/birth-date') return json(200, { ok: true, adult: true });
+      if (p === '/v1/me/contacts/later') return json(200, { ok: true });
+      if (p === '/v1/me/password' && method === 'PUT') return json(200, { ok: true });
+      if (p === '/v1/me/recovery-codes') return json(200, { ok: true, recoveryCode: 'KQ7MP-4XN2R-H8WTB-3CVJD', backupCodes: ['7KQM-4XNR', 'H8WT-B3CV'] });
+      if (p === '/v1/me/signup/finish') {
+        api.newAccount = false;
+        return json(200, { ok: true });
+      }
       if (p === '/v1/me/contacts/start') return json(202, { ok: true, codeId: 'cod_2' });
       if (p === '/v1/me/contacts/finish') {
         if (body.code !== '123456') return json(400, { ok: false, code: 'invalid', field: 'code', message: "That code isn't right." });

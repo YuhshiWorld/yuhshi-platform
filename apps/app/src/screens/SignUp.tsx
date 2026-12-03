@@ -163,8 +163,9 @@ export function SignUp() {
     const r = await session.api.post('/v1/me/signup/finish', { agreed: true });
     setBusy(false);
     if (r.ok) {
-      await session.refreshMe();
+      // The address changes first: the tabs open on the address they find, and /welcome is not one of theirs.
       platform.location.replace('/world');
+      await session.refreshMe();
       return;
     }
     failed(r);

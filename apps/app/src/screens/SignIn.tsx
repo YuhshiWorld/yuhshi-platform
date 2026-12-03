@@ -67,7 +67,8 @@ export function SignIn() {
   useEffect(() => {
     const path = platform.location.path();
     if (!path.startsWith('/signin')) {
-      if (path !== '/') returnTo.current = path;
+      // Signed-out addresses (/recover, /welcome) are never a place to come back to after signing in.
+      if (path !== '/' && !/^\/(recover|welcome)(\/|$)/.test(path)) returnTo.current = path;
       platform.location.replace('/signin' + (typeof window !== 'undefined' && platform.kind === 'web' ? window.location.search + window.location.hash : ''));
     }
   }, [platform]);
