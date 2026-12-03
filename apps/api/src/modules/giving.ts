@@ -1,8 +1,8 @@
 import type { FastifyInstance } from 'fastify';
 import type { Db } from '@yuhshi/db';
 import { giving as gifts } from '@yuhshi/registers/gifts';
-import { requireUser } from '../auth';
-import { requireBothContacts } from '../sign-in';
+import { requireSession, requireUser } from '../auth';
+import { requireBothContacts, requireConfirmed } from '../sign-in';
 import { fail, type AppContext } from '../server';
 import { activeLimit } from './safety';
 import { isNewAccount, pauseEnd } from '../giving-rules';
@@ -62,8 +62,9 @@ export function givingModule(ctx: AppContext) {
     });
 
     app.post<{ Body: { receiving?: unknown; monthlyLimitUsd?: unknown; coolingOff?: unknown; pauseMonths?: unknown } }>('/v1/me/giving', async (req, reply) => {
-      const userId = await requireUser(ctx.db, ctx.now(), req, reply);
-      if (!userId) return reply;
+      const session = await requireSession(ctx.db, ctx.now(), req, reply);
+      if (!session) return reply;
+      const userId = session.userId;
       const now = ctx.now();
       const b = req.body ?? {};
       const current = await givingSettings(ctx.db, userId, now);
@@ -79,6 +80,8 @@ export function givingModule(ctx: AppContext) {
           if (await activeLimit(ctx.db, userId, now)) return fail(reply, 'forbidden', 'Gifts are paused on your account for now. See Decisions about you in Safety.');
           // Receiving gifts is money: it needs a confirmed email and phone number (owner, 2026-12-03).
           if (!(await requireBothContacts(ctx.db, userId, reply))) return reply;
+          // Turning gifts on is money: "Confirm it's you" first. Turning them off never waits (owner, 2026-12-03).
+          if (!current.receiving && !(await requireConfirmed(ctx.db, now, session.sessionId, reply))) return reply;
         }
         next.receiving = b.receiving;
       }

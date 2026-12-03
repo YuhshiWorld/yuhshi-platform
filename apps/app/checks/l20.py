@@ -76,6 +76,10 @@ class FakeApi:
             return body(202, {'ok': True, 'id': 'rcv_1', 'secret': 'rcv_secret', 'method': 'passport-friends', 'status': 'waiting-approvals', 'approvalsNeeded': 2})
         if path == '/v1/recover/status':
             return body(200, {'ok': True, 'status': 'waiting-approvals', 'readyAt': None, 'approvals': 1})
+        if path == '/v1/auth/two-step':
+            return body(401, {'ok': False, 'code': 'unauthenticated', 'field': 'code', 'message': "That code didn't work."})
+        if path == '/v1/auth/two-step/key/options':
+            return body(503, {'ok': False, 'code': 'unavailable', 'message': 'x'})
         if path == '/v1/auth/passkey/options':
             return body(503, {'ok': False, 'code': 'unavailable', 'message': 'x'})
         if path == '/v1/legal/notices':
@@ -87,11 +91,20 @@ class FakeApi:
         if path == '/v1/me/security':
             full = self.security == 'full'
             return body(200, {'ok': True, 'email': {'masked': 'a***@e***.com'}, 'phone': {'last2': '78'} if full else None, 'password': {'set': full, 'setAt': '2026-11-30T10:00:00.000Z' if full else None},
-                              'passkeys': 1, 'recoveryCodes': {'set': True, 'backupLeft': 7 if full else 10}, 'passportFriends': 3 if full else 0, 'restrictedUntil': '2026-12-04T10:00:00.000Z' if full else None,
+                              'passkeys': 1 if full else 0, 'twoStep': {'app': full, 'keys': 1 if full else 0}, 'recoveryCodes': {'set': True, 'backupLeft': 7 if full else 10}, 'passportFriends': 3 if full else 0, 'restrictedUntil': '2026-12-04T10:00:00.000Z' if full else None,
                               'signupComplete': not self.signup, 'moneyReady': full, 'missing': [] if full else ['phone'], 'reminder': {'card': self.security == 'reminder', 'notify': self.security == 'reminder'},
-                              'fixes': [] if full else ['add-phone', 'choose-passport-friends'],
+                              'fixes': [] if full else ['add-phone', 'add-two-step', 'choose-passport-friends'],
                               'recentSignIns': [{'id': 'ses_1', 'deviceName': 'Chrome on Android', 'method': 'email-code', 'at': '2026-12-01T10:00:00.000Z', 'active': True, 'current': True},
                                                 {'id': 'ses_2', 'deviceName': 'Safari on iOS with a very long device name that wraps', 'method': 'qr', 'at': '2026-11-20T10:00:00.000Z', 'active': False, 'current': False}]})
+        if path == '/v1/me/two-step' and req.method == 'GET':
+            full = self.security == 'full'
+            return body(200, {'ok': True, 'app': {'on': full, 'since': '2026-12-02T10:00:00.000Z' if full else None},
+                              'keys': [{'id': 'key_1', 'name': 'Security key on the office keyring with a long name', 'createdAt': '2026-12-02T10:00:00.000Z', 'lastUsedAt': None}] if full else [],
+                              'backupCodesLeft': 7 if full else 10})
+        if path == '/v1/me/two-step/app/start':
+            if getattr(self, 'setup', None) == 'two-step-setup':
+                return body(200, {'ok': True, 'secret': 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP', 'uri': 'otpauth://totp/Yuhshi:%40ama.mensah?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP&issuer=Yuhshi&algorithm=SHA1&digits=6&period=30'})
+            return body(403, {'ok': False, 'code': 'confirmNeeded', 'message': "Confirm it's you first."})
         if path == '/v1/me/approvals' and req.method == 'GET':
             return body(200, {'ok': True, 'approvals': [{'id': 'apr_2', 'deviceName': 'Firefox on Windows', 'askedAt': '2026-12-03T09:00:00.000Z'}] if self.security == 'full' else []})
         if path.startswith('/v1/me/approvals/'):
@@ -263,6 +276,8 @@ STATES = [
     ('signin-password', '/signin', False, 'password'),
     ('signin-device', '/signin', False, 'device'),
     ('signin-qr', '/signin', False, 'qr'),
+    ('signin-two-step', '/signin#twostep=tsk_1&app=1&keys=1', False, None),
+    ('signin-two-step-wrong', '/signin#twostep=tsk_1&app=1&keys=0', False, 'two-step-wrong'),
     ('recover', '/recover', False, None),
     ('recover-waiting', '/recover', False, 'recover-friends'),
     ('signup-language', '/welcome', 'signup', None),
@@ -277,6 +292,9 @@ STATES = [
     ('security-confirm', '/settings/security', 'full', 'security-confirm'),
     ('security-pause', '/settings/security', 'full', 'security-pause'),
     ('security-add-phone', '/settings/security', True, 'security-add-phone'),
+    ('security-two-step-setup', '/settings/security', True, 'two-step-setup'),
+    ('security-confirm-none', '/settings/security', True, 'confirm-none'),
+    ('security-two-step-on', '/settings/security', 'full', 'two-step-section'),
     ('profile-reminder', '/profile', 'reminder', None),
     ('world-reminder', '/world', 'reminder', None),
     ('world', '/world', True, None),
@@ -509,6 +527,7 @@ def run():
                 page.on('console', lambda m: errors.append(m.text) if m.type == 'error' else None)
                 page.on('pageerror', lambda e: errors.append(str(e)))
                 api = FakeApi(signed_in=bool(signed), security_fails=(signed == 'fail'), signup=(signed == 'signup'), security={'full': 'full', 'reminder': 'reminder'}.get(str(signed), 'some'), age={'age-done': 'done', 'age-not-passed': 'not-passed'}.get(setup or '', 'needed'), picture={'photo-held': 'photo-held', 'initials': 'initials', 'cover-none': 'cover-none', 'cover-refused': 'cover-refused', 'no-country': 'no-country'}.get(setup or '', 'avatar'))
+                api.setup = setup
                 page.route('**/v1/**', api.handle)
                 page.add_init_script(f"localStorage.setItem('yuh_lang', '{lang}'); localStorage.setItem('yuh_country', '{'FR' if setup == 'country-FR' else 'NG'}');")
                 if setup == 'seed':
@@ -601,6 +620,16 @@ def run():
                 if setup == 'security-confirm':
                     page.get_by_test_id('approve-apr_2').click()
                     page.wait_for_timeout(600)
+                if setup == 'two-step-wrong':
+                    page.get_by_test_id('two-step-code').fill('111111')
+                    page.get_by_test_id('two-step-continue').click()
+                    page.wait_for_timeout(400)
+                if setup == 'two-step-section':
+                    page.get_by_test_id('two-step-section').scroll_into_view_if_needed()
+                    page.wait_for_timeout(300)
+                if setup in ('two-step-setup', 'confirm-none'):
+                    page.get_by_test_id('two-step-app-start').click()
+                    page.wait_for_timeout(700)
                 if setup == 'security-pause':
                     page.get_by_test_id('pause').click()
                     page.wait_for_timeout(300)

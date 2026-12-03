@@ -96,6 +96,7 @@ export function SecurityCheckup({ onChanged }: { onChanged?: () => void }) {
     'add-email': 'security.fix.add-email',
     'add-phone': 'security.fix.add-phone',
     'add-passkey': 'security.fix.add-passkey',
+    'add-two-step': 'security.fix.add-two-step',
     'new-recovery-codes': 'security.fix.new-recovery-codes',
     'choose-passport-friends': 'security.fix.choose-passport-friends',
   };
@@ -104,6 +105,7 @@ export function SecurityCheckup({ onChanged }: { onChanged?: () => void }) {
     if (f === 'add-phone') return setOpen('phone');
     if (f === 'new-recovery-codes') return void newCodes();
     if (f === 'choose-passport-friends') return void openFriends();
+    if (f === 'add-two-step') return setNotice({ tone: 'info', text: w.t('security.fix.twoStepBelow') });
     setNotice({ tone: 'info', text: w.t('security.fix.passkeyBelow') });
   };
 

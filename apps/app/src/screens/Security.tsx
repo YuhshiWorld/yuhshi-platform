@@ -1,7 +1,7 @@
 /**
  * Security in Settings: the checkup and the Sign-Up and Sign-In Framework parts (SecurityCheckup), your devices
  * (sign out of one or all), ways in (Google, Microsoft, Apple, connected only by signing in with them) and passkeys.
- * Removing a way in goes through "Confirm it's you". Needs a connection; says so when there is none.
+ * the two-step check (2FA). Removing a way in goes through "Confirm it's you". Needs a connection; says so when there is none.
  */
 import { useCallback, useEffect, useState } from 'react';
 import { View } from 'react-native';
@@ -13,6 +13,7 @@ import { Padded, Page, Section } from '../components/Chrome';
 import { attestationToJSON, creationOptionsFromJSON, passkeysSupported } from '../webauthn';
 import { withConfirm } from '../components/Confirm';
 import { SecurityCheckup } from './SecurityCheckup';
+import { TwoStep } from './TwoStep';
 
 interface Device { id: string; deviceName: string; method: string; signedInAt: string; current: boolean }
 interface Connected { provider: string; addedAt: string }
@@ -113,6 +114,8 @@ export function Security() {
         </Padded>
       ) : null}
 
+      <TwoStep onChanged={() => void load()} />
+
       <Section title={w.t('security.devices')}>
         {data.devices.map((d) => (
           <Row
@@ -137,7 +140,8 @@ export function Security() {
                   loading={busy === 'all'}
                   onPress={() =>
                     void act('all', async () => {
-                      const r = await session.api.post('/v1/auth/signout-everywhere');
+                      // From a device signed in under 24 hours ago, "Confirm it's you" first.
+                      const r = await withConfirm(() => session.api.post('/v1/auth/signout-everywhere'));
                       if (r.ok) await session.ended();
                       return r;
                     })

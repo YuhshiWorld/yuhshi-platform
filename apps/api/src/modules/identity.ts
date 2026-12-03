@@ -5,6 +5,8 @@ import { appOrigin, cleanDeviceName, clearedSessionCookie, createSession, hashTo
 import { fail, type AppContext } from '../server';
 import { seal, unseal } from '../seal';
 import { issueCode } from './security';
+import { SECURITY, requireConfirmed } from '../sign-in';
+import { openTicket, twoStepNeeded } from '../two-step';
 import { randomBytes } from 'node:crypto';
 
 /** Where to return after signing in: a path on Yuhshi only, never another site (gates that return, L16). */
@@ -81,7 +83,7 @@ export function identityModule(ctx: AppContext) {
       return reply.status(202).send({ ok: true, codeId: codeId ?? newId('code', ctx.now().getTime()), channel, message: 'If that username is yours, we sent a code to the email or phone number on it.' });
     });
 
-    app.post<{ Body: { token?: unknown; deviceName?: unknown; cookie?: unknown; shared?: unknown } }>('/v1/auth/email/finish', async (req, reply) => {
+    app.post<{ Body: { token?: unknown; deviceName?: unknown; cookie?: unknown; shared?: unknown; trust?: unknown } }>('/v1/auth/email/finish', async (req, reply) => {
       const token = typeof req.body?.token === 'string' ? req.body.token : '';
       const now = ctx.now();
       const result = await ctx.db.transaction(async (tx) => {
@@ -109,10 +111,14 @@ export function identityModule(ctx: AppContext) {
         }
         if (!isNew) await tx.query('UPDATE users SET email_confirmed_at = COALESCE(email_confirmed_at, $2) WHERE id = $1', [user.id, now.toISOString()]);
         const shared = links[0]!.shared === true || req.body?.shared === true;
+        // The two-step check (2FA) comes before any session, as for every way in.
+        const ways = isNew ? null : await twoStepNeeded(tx, now, { userId: user.id, method: 'email-link', trust: req.body?.trust });
+        if (ways) return { twoStep: { ticket: await openTicket(tx, now, { userId: user.id, method: 'email-link', next: links[0]!.next_path ?? null, shared, deviceName: cleanDeviceName(req.body?.deviceName) }), app: ways.app, keys: ways.keys > 0 } };
         const created = await createSession(tx, { userId: user.id, method: 'email-link', deviceName: cleanDeviceName(req.body?.deviceName), now, shared });
         return { userId: user.id, sessionToken: created.token, sessionId: created.sessionId, isNew, next: links[0]!.next_path ?? null, shared };
       });
       if (!result) return fail(reply, 'invalid', 'This sign-in link has expired or was already used. Ask for a new one.');
+      if ('twoStep' in result) return reply.send({ ok: true, twoStep: result.twoStep });
       if (req.body?.cookie === true) reply.header('set-cookie', sessionCookie(result.sessionToken, result.shared));
       return reply.send({ ok: true, ...result });
     });
@@ -153,8 +159,14 @@ export function identityModule(ctx: AppContext) {
     });
 
     app.post('/v1/auth/signout-everywhere', async (req, reply) => {
-      const session = await requireSession(ctx.db, ctx.now(), req, reply);
+      const now = ctx.now();
+      const session = await requireSession(ctx.db, now, req, reply);
       if (!session) return reply;
+      // From a device signed in under 24 hours ago, "Confirm it's you" first, so a new sign-in cannot throw the
+      // owner out of every device (owner, 2026-12-03). An older device signs everyone out at once.
+      const age = (await ctx.db.query<{ created_at: string }>('SELECT created_at FROM sessions WHERE id = $1', [session.sessionId]))[0];
+      const newDevice = !age || now.getTime() - new Date(age.created_at).getTime() < SECURITY.confirmItsYou.newDeviceHours * 3_600_000;
+      if (newDevice && !(await requireConfirmed(ctx.db, now, session.sessionId, reply))) return reply;
       const done = await ctx.db.query<{ id: string }>('UPDATE sessions SET revoked_at = $2 WHERE user_id = $1 AND revoked_at IS NULL RETURNING token_hash AS id', [
         session.userId,
         ctx.now().toISOString(),

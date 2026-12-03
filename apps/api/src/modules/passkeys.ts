@@ -116,7 +116,7 @@ export function passkeysModule(ctx: AppContext) {
     app.post<{ Body: { challengeId?: unknown; response?: unknown; deviceName?: unknown; cookie?: unknown; shared?: unknown } }>('/v1/auth/passkey/finish', async (req, reply) => {
       const challenge = await takeChallenge(String(req.body?.challengeId ?? ''), 'signin', null);
       const credentialId = (req.body?.response as { id?: unknown } | undefined)?.id;
-      const row = typeof credentialId === 'string' ? (await ctx.db.query<PasskeyRow>('SELECT * FROM passkeys WHERE id = $1', [credentialId]))[0] : undefined;
+      const row = typeof credentialId === 'string' ? (await ctx.db.query<PasskeyRow>("SELECT * FROM passkeys WHERE id = $1 AND kind = 'passkey'", [credentialId]))[0] : undefined;
       // One answer for every failure, so nobody learns which passkeys exist.
       const refuse = () => fail(reply, 'unauthenticated', 'That passkey did not work. Try again, or sign in with an email link.');
       if (!challenge || !row) return refuse();
@@ -136,7 +136,7 @@ export function passkeysModule(ctx: AppContext) {
     app.get('/v1/passkeys', async (req, reply) => {
       const session = await requireSession(ctx.db, ctx.now(), req, reply);
       if (!session) return reply;
-      const rows = await ctx.db.query<PasskeyRow>('SELECT * FROM passkeys WHERE user_id = $1 ORDER BY created_at', [session.userId]);
+      const rows = await ctx.db.query<PasskeyRow>("SELECT * FROM passkeys WHERE user_id = $1 AND kind = 'passkey' ORDER BY created_at", [session.userId]);
       return reply.send({
         ok: true,
         passkeys: rows.map((r) => ({ id: r.id, name: r.name, addedAt: new Date(r.created_at).toISOString(), lastUsedAt: r.last_used_at ? new Date(r.last_used_at).toISOString() : null })),
@@ -153,7 +153,7 @@ export function passkeysModule(ctx: AppContext) {
       if (!(await requireConfirmed(ctx.db, now, session.sessionId, reply))) return reply;
       if (!(await hasOtherStrongWay(ctx.db, session.userId, 'passkey', req.params.id))) return fail(reply, 'conflict', 'Add a password first. Every account keeps a passkey, a password, or Google, Microsoft or Apple.');
       const removed = await ctx.db.transaction(async (tx) => {
-        const rows = await tx.query<{ name: string }>('DELETE FROM passkeys WHERE id = $1 AND user_id = $2 RETURNING name', [req.params.id, session.userId]);
+        const rows = await tx.query<{ name: string }>("DELETE FROM passkeys WHERE id = $1 AND user_id = $2 AND kind = 'passkey' RETURNING name", [req.params.id, session.userId]);
         if (!rows[0]) return false;
         await appendToStream(tx, session.userId, {
           id: newId('event', now.getTime()),

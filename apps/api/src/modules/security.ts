@@ -3,6 +3,7 @@ import { newId, normaliseUsername } from '@yuhshi/contracts';
 import { appendToStream, type Db } from '@yuhshi/db';
 import { appOrigin, cleanDeviceName, createSession, hashToken, randomToken, requireSession, sessionCookie, type SignInMethod } from '../auth';
 import { fail, type AppContext } from '../server';
+import { openTicket, twoStepNeeded, twoStepWays } from '../two-step';
 import { seal, unseal } from '../seal';
 import { safeNext } from './identity';
 import {
@@ -150,13 +151,22 @@ const codeWords = { wrong: "That code isn't right. Check it and try again.", exp
 /** Starts a session and answers the way every sign-in does. */
 export async function signedIn(
   ctx: AppContext,
-  req: FastifyRequest<{ Body: { deviceName?: unknown; cookie?: unknown; shared?: unknown } }>,
+  req: FastifyRequest<{ Body: { deviceName?: unknown; cookie?: unknown; shared?: unknown; trust?: unknown } }>,
   reply: FastifyReply,
-  input: { userId: string; method: SignInMethod; isNew?: boolean; next?: string | null; shared?: boolean },
+  input: { userId: string; method: SignInMethod; isNew?: boolean; next?: string | null; shared?: boolean; passedTwoStep?: boolean; deviceName?: string | null; extra?: Record<string, unknown> },
 ) {
   const now = ctx.now();
   const shared = input.shared === true || req.body?.shared === true;
-  const created = await createSession(ctx.db, { userId: input.userId, method: input.method, deviceName: cleanDeviceName(req.body?.deviceName), now, shared });
+  // The two-step check (2FA) comes before any session, on a device that has not passed it in the last 30 days.
+  if (!input.passedTwoStep) {
+    const ways = await twoStepNeeded(ctx.db, now, { userId: input.userId, method: input.method, trust: req.body?.trust });
+    if (ways) {
+      const ticket = await openTicket(ctx.db, now, { userId: input.userId, method: input.method, isNew: input.isNew === true, next: input.next ?? null, shared, deviceName: cleanDeviceName(req.body?.deviceName) });
+      return reply.send({ ok: true, twoStep: { ticket, app: ways.app, keys: ways.keys > 0 } });
+    }
+  }
+  const deviceName = input.deviceName !== undefined ? input.deviceName : cleanDeviceName(req.body?.deviceName);
+  const created = await createSession(ctx.db, { userId: input.userId, method: input.method, deviceName, now, shared });
   if (req.body?.cookie === true) reply.header('set-cookie', sessionCookie(created.token, shared));
   const u = await userRow(ctx.db, input.userId);
   const missing = await contactsMissing(ctx.db, input.userId);
@@ -171,6 +181,7 @@ export async function signedIn(
     shared,
     // After a sign-in on a new device, a missing second contact is offered again (reminders table).
     askSecondContact: Boolean(u?.signup_completed_at) && missing.length === 1,
+    ...input.extra,
   });
 }
 
@@ -505,6 +516,9 @@ export function securityModule(ctx: AppContext) {
       const session = await requireSession(ctx.db, ctx.now(), req, reply);
       if (!session) return reply;
       const u = (await userRow(ctx.db, session.userId))!;
+      // Decision (a), owner 2026-12-03: an email or text code confirms only while none of the three choices
+      // (passkey, password, two-step check) is set up. Once one is, that is what confirms.
+      if (await hasConfirmChoice(ctx.db, u.id, Boolean(u.password_hash))) return fail(reply, 'forbidden', "Use your passkey, password or two-step check to confirm it's you.");
       const channel: Channel = req.body?.channel === 'phone' ? 'phone' : 'email';
       const target = channel === 'email' ? (u.email_confirmed_at ? u.email : null) : await accountPhone(ctx, u);
       if (!target) return fail(reply, 'invalid', channel === 'email' ? 'Your account has no confirmed email.' : 'Your account has no confirmed phone number.', { field: 'channel' });
@@ -545,7 +559,7 @@ export function securityModule(ctx: AppContext) {
         [String(req.body?.challengeId ?? ''), now, session.userId],
       ))[0];
       const credentialId = (req.body?.response as { id?: unknown } | undefined)?.id;
-      const pk = typeof credentialId === 'string' ? (await ctx.db.query<{ id: string; public_key: string; counter: string | number; transports: string[] }>('SELECT * FROM passkeys WHERE id = $1 AND user_id = $2', [credentialId, session.userId]))[0] : undefined;
+      const pk = typeof credentialId === 'string' ? (await ctx.db.query<{ id: string; public_key: string; counter: string | number; transports: string[] }>("SELECT * FROM passkeys WHERE id = $1 AND user_id = $2 AND kind = 'passkey'", [credentialId, session.userId]))[0] : undefined;
       if (!ch || !pk) return fail(reply, 'unauthenticated', 'That passkey did not work. Try again, or use another way.');
       const result = await ctx.webauthn.verifyAuthentication({ response: req.body?.response, expectedChallenge: ch.challenge, passkey: { id: pk.id, publicKey: pk.public_key, counter: Number(pk.counter), transports: pk.transports } });
       if (!result) return fail(reply, 'unauthenticated', 'That passkey did not work. Try again, or use another way.');
@@ -560,7 +574,7 @@ export function securityModule(ctx: AppContext) {
       if (!session) return reply;
       const now = ctx.now();
       const u = (await userRow(ctx.db, session.userId))!;
-      const passkeys = Number((await ctx.db.query<{ n: string | number }>('SELECT count(*) AS n FROM passkeys WHERE user_id = $1', [u.id]))[0]?.n ?? 0);
+      const passkeys = Number((await ctx.db.query<{ n: string | number }>("SELECT count(*) AS n FROM passkeys WHERE user_id = $1 AND kind = 'passkey'", [u.id]))[0]?.n ?? 0);
       const outside = (await ctx.db.query<{ provider: string }>('SELECT provider FROM outside_accounts WHERE user_id = $1', [u.id]).catch(() => [])).map((r) => r.provider);
       const codes = await ctx.db.query<{ kind: string; used_at: string | null }>('SELECT kind, used_at FROM recovery_codes WHERE user_id = $1', [u.id]);
       const friends = (await ctx.db.query<{ friend_id: string }>('SELECT friend_id FROM recovery_friends WHERE user_id = $1', [u.id])).map((r) => r.friend_id);
@@ -570,6 +584,7 @@ export function securityModule(ctx: AppContext) {
         [u.id, since],
       );
       const missing = await contactsMissing(ctx.db, u.id);
+      const twoStep = await twoStepWays(ctx.db, u.id);
       const backupLeft = codes.filter((c) => c.kind === 'backup' && !c.used_at).length;
       const hasRecovery = codes.some((c) => c.kind === 'recovery' && !c.used_at);
       const reminder = safeReminder(
@@ -587,6 +602,7 @@ export function securityModule(ctx: AppContext) {
       if (missing.includes('email')) fixes.push('add-email');
       if (missing.includes('phone')) fixes.push('add-phone');
       if (!passkeys) fixes.push('add-passkey');
+      if (!twoStep.app && !twoStep.keys) fixes.push('add-two-step');
       if (!hasRecovery || backupLeft < 3) fixes.push('new-recovery-codes');
       if (friends.length < SECURITY.recovery.find((r) => r.id === 'passport-friends')!.friends!) fixes.push('choose-passport-friends');
       return reply.send({
@@ -595,6 +611,7 @@ export function securityModule(ctx: AppContext) {
         phone: u.phone_confirmed_at ? { last2: u.phone_last2, confirmed: true } : null,
         password: { set: Boolean(u.password_hash), setAt: u.password_set_at ? new Date(u.password_set_at).toISOString() : null },
         passkeys,
+        twoStep: { app: twoStep.app, keys: twoStep.keys },
         outside,
         recoveryCodes: { set: hasRecovery, backupLeft },
         passportFriends: friends.length,
@@ -628,7 +645,7 @@ export function securityModule(ctx: AppContext) {
 export async function hasOtherStrongWay(db: Db, userId: string, except: 'password' | 'passkey' | 'outside' | null, passkeyId?: string): Promise<boolean> {
   const u = (await db.query<{ password_hash: string | null }>('SELECT password_hash FROM users WHERE id = $1', [userId]))[0];
   if (except !== 'password' && u?.password_hash) return true;
-  const pk = await db.query<{ id: string }>('SELECT id FROM passkeys WHERE user_id = $1', [userId]);
+  const pk = await db.query<{ id: string }>("SELECT id FROM passkeys WHERE user_id = $1 AND kind = 'passkey'", [userId]);
   if (pk.some((p) => !(except === 'passkey' && p.id === passkeyId))) return true;
   const out = await db.query<{ provider: string }>('SELECT provider FROM outside_accounts WHERE user_id = $1', [userId]).catch(() => [] as Array<{ provider: string }>);
   return except === 'outside' ? out.length > 1 : out.length > 0;
@@ -637,10 +654,18 @@ export async function hasOtherStrongWay(db: Db, userId: string, except: 'passwor
 /** Removes an account whose sign-up stopped at the age gate: nothing about it is kept. */
 async function removeUnfinished(db: Db, userId: string) {
   // Each on its own: a table that does not hold this account simply has nothing to remove.
-  for (const t of ['sessions', 'recovery_codes', 'recovery_friends', 'passkeys', 'lock_keys', 'outside_accounts', 'sign_in_codes']) await db.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]).catch(() => undefined);
+  for (const t of ['sessions', 'trusted_devices', 'two_step_tickets', 'recovery_codes', 'recovery_friends', 'passkeys', 'lock_keys', 'outside_accounts', 'sign_in_codes']) await db.query(`DELETE FROM ${t} WHERE user_id = $1`, [userId]).catch(() => undefined);
   await db.query('DELETE FROM usernames WHERE owner_id = $1', [userId]).catch(() => undefined);
   const gone = await db.query<{ id: string }>('DELETE FROM users WHERE id = $1 AND signup_completed_at IS NULL RETURNING id', [userId]).catch(() => [] as Array<{ id: string }>);
   // If something still points at the account, everything personal on it is cleared and it can never sign in.
-  if (!gone[0]) await db.query("UPDATE users SET email = NULL, phone_hash = NULL, phone_sealed = NULL, phone_last2 = NULL, password_hash = NULL, frozen_at = now() WHERE id = $1", [userId]);
+  if (!gone[0]) await db.query("UPDATE users SET email = NULL, phone_hash = NULL, phone_sealed = NULL, phone_last2 = NULL, password_hash = NULL, totp_sealed = NULL, totp_pending_sealed = NULL, totp_on_at = NULL, frozen_at = now() WHERE id = $1", [userId]);
   // The event log keeps only that an account was made (no email, number or birth date).
+}
+
+/** Whether any of the three "Confirm it's you" choices is set up: a passkey, a password, or the two-step check. */
+export async function hasConfirmChoice(db: Db, userId: string, hasPassword: boolean): Promise<boolean> {
+  if (hasPassword) return true;
+  const ways = await twoStepWays(db, userId);
+  if (ways.app || ways.keys) return true;
+  return (await db.query("SELECT 1 FROM passkeys WHERE user_id = $1 AND kind = 'passkey' LIMIT 1", [userId])).length > 0;
 }

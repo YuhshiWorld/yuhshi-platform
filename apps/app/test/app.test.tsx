@@ -206,12 +206,75 @@ describe('the app (W3)', () => {
     expect(code.value).toBe('482913');
     fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
     expect(await screen.findByText("Confirm it's you")).toBeTruthy();
-    fireEvent.change(await screen.findByLabelText('Password'), { target: { value: 'correct horse battery staple' } });
+    fireEvent.change(await screen.findByTestId('confirm-password'), { target: { value: 'correct horse battery staple' } });
     fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
     expect(await screen.findByText('Approved.')).toBeTruthy();
     const sent = api.calls.filter((c) => c.path === '/v1/me/approvals/apr_1');
     expect(sent.at(-1)?.body).toMatchObject({ code: '482913', via: 'qr' });
     expect(sent).toHaveLength(2);
+  });
+
+  it('asks for the two-step check (2FA) after the code, then trusts this device for next time', async () => {
+    const api = fakeApi();
+    api.twoStepOn = true;
+    const device = fakeDevice(api, { prefs: { yuh_lang: 'en' } });
+    render(<App platform={device} />);
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Email' }), { target: { value: 'ama@example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue with email' }));
+    fireEvent.change(await screen.findByRole('textbox', { name: '6-digit code' }), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    const second = await screen.findByRole('textbox', { name: 'Code from your authenticator app' });
+    expect(screen.getByText("We won't ask again on this device for 30 days.")).toBeTruthy();
+    fireEvent.change(second, { target: { value: '111111' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    expect(await screen.findByText(/Codes change every 30 seconds/)).toBeTruthy();
+    fireEvent.change(screen.getByRole('textbox', { name: 'Code from your authenticator app' }), { target: { value: '654321' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByTestId('tab-bar');
+    expect(device.prefsMap.get('yuh_trusted_device')).toBe('trusted-1');
+    expect(api.calls.filter((c) => c.path === '/v1/auth/two-step').at(-1)?.body).toMatchObject({ ticket: 'tsk_1', code: '654321' });
+  });
+
+  it('sends the trusted-device note, but never from a shared phone', async () => {
+    const api = fakeApi();
+    api.twoStepOn = true;
+    const device = fakeDevice(api, { prefs: { yuh_lang: 'en', yuh_trusted_device: 'trusted-1' } });
+    render(<App platform={device} />);
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Email' }), { target: { value: 'ama@example.com' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue with email' }));
+    fireEvent.change(await screen.findByRole('textbox', { name: '6-digit code' }), { target: { value: '123456' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }));
+    await screen.findByTestId('tab-bar');
+    expect(api.calls.filter((c) => c.path === '/v1/auth/code/finish').at(-1)?.body).toMatchObject({ trust: 'trusted-1' });
+  });
+
+  it("Confirm it's you always shows passkey, password and 2FA, and a code only while none is set up", async () => {
+    const { api } = await signedInApp('/settings/security');
+    fireEvent.click(await screen.findByTestId('two-step-app-start'));
+    await screen.findByTestId('confirm-sheet');
+    for (const name of ['Passkey', 'Password', 'Two-step check (2FA)']) expect(screen.getByRole('radio', { name: new RegExp(`^${name.replace(/[()]/g, '\\$&')}\\. Not set up yet$`) })).toBeTruthy();
+    expect(screen.getByTestId('confirm-codes')).toBeTruthy();
+    // Nothing is ticked while nothing is set up; tapping one says how to set it up.
+    expect(screen.getAllByRole('radio').every((r) => r.getAttribute('aria-checked') === 'false')).toBe(true);
+    fireEvent.click(screen.getByTestId('confirm-way-two-step'));
+    expect(await screen.findByTestId('confirm-two-step-none-go')).toBeTruthy();
+    await act(async () => fireEvent.click(screen.getByTestId('confirm-cancel')));
+    expect(screen.queryByTestId('confirm-sheet')).toBeNull();
+    // With a password set, the code goes away and the password is the first choice.
+    api.security = { ...api.security, password: { set: true, setAt: '2026-12-01T10:00:00.000Z' } };
+    fireEvent.click(await screen.findByTestId('two-step-app-start'));
+    await screen.findByTestId('confirm-password');
+    expect(screen.queryByTestId('confirm-codes')).toBeNull();
+    expect(screen.getByRole('radio', { name: 'Password' }).getAttribute('aria-checked')).toBe('true');
+    fireEvent.change(screen.getByTestId('confirm-password'), { target: { value: 'correct horse battery staple' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    // Then the authenticator app is set up with its QR code, or the key typed by hand.
+    expect(await screen.findByTestId('two-step-setup')).toBeTruthy();
+    expect(screen.getByTestId('two-step-secret').textContent).toBe('JBSW Y3DP EHPK 3PXP JBSW Y3DP EHPK 3PXP');
+    fireEvent.change(screen.getByRole('textbox', { name: 'Code from your authenticator app' }), { target: { value: '654321' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Turn on' }));
+    expect(await screen.findByText('The two-step check is on.')).toBeTruthy();
+    expect(screen.getByText(/^On since .*2026$/)).toBeTruthy();
   });
 
   it('Security: "Someone else got into my account" signs out everywhere after one more tap', async () => {

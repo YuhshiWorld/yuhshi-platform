@@ -228,6 +228,39 @@
    ],
    "wipe": false
   },
+  "twoStep": {
+   "ways": [
+    "authenticator-app",
+    "security-key"
+   ],
+   "neverText": true,
+   "totp": {
+    "algorithm": "SHA1",
+    "digits": 6,
+    "periodSeconds": 30,
+    "window": 1,
+    "replayRefused": true
+   },
+   "askWhen": "Every sign-in on a device that has not passed the check in the last 30 days",
+   "skipFor": [
+    "passkey",
+    "other-device",
+    "qr",
+    "recovery"
+   ],
+   "skipNote": "A passkey is already two factors; approving from a signed-in device or QR is checked on that device; a recovery has its own proofs and waits.",
+   "trustDays": 30,
+   "trustNeverOnSharedPhone": true,
+   "backupCodesWork": true,
+   "ticketMinutes": 10,
+   "ticketTries": 5,
+   "forgetTrustedDevicesWhen": [
+    "two-step-removed",
+    "recovery",
+    "someone-else-got-in"
+   ],
+   "securityKeyNeverSignsInAlone": true
+  },
   "recoveryCodes": {
    "recoveryCode": 1,
    "backupCodes": 10,
@@ -281,11 +314,35 @@
   },
   "confirmItsYou": {
    "minutes": 10,
-   "needs": [
+   "choices": [
     "passkey",
     "password",
-    "email-or-phone-code"
+    "two-step"
    ],
+   "alwaysShowAllChoices": true,
+   "notSetUp": "Each choice not set up stays on the list with a way to set it up (owner, 2026-12-03).",
+   "codeOnlyWhenNoneSetUp": "email-or-phone-code",
+   "codeNote": "Decision (a), owner 2026-12-03: an email or text code confirms only for accounts with no passkey, password or 2FA yet (for example, Google, Microsoft or Apple only).",
+   "actions": [
+    "password",
+    "passkey-remove",
+    "outside-unlink",
+    "email-or-phone",
+    "real-name",
+    "recovery-codes",
+    "passport-friends",
+    "approve-device",
+    "approve-friend-recovery",
+    "two-step-change",
+    "gifts-receiving",
+    "payout-details",
+    "sign-out-everywhere-from-new-device",
+    "download-data",
+    "close-account",
+    "org-admins",
+    "developer-keys"
+   ],
+   "newDeviceHours": 24,
    "neverBefore": [
     "report",
     "block",

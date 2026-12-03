@@ -65,6 +65,13 @@ async function signIn(email = 'ama@example.com') {
 }
 const auth = (t: string) => ({ authorization: `Bearer ${t}` });
 
+/** "Confirm it's you" for 10 minutes; the ways to confirm are tested in security.test.ts. */
+const confirmed = (token: string) => app.inject({ method: 'POST', url: '/v1/auth/confirm/code/start', headers: auth(token), payload: { channel: 'email' } }).then(async (r) => {
+  const code = mail.last()!.text.match(/\b(\d{6})\b/)![1]!;
+  const done = await app.inject({ method: 'POST', url: '/v1/auth/confirm/code/finish', headers: auth(token), payload: { codeId: r.json().codeId, code } });
+  expect(done.statusCode).toBe(200);
+});
+
 /** Signs in and gives a real name and display name (L19). */
 async function namedSignIn(email = 'ama@example.com') {
   const who = await signIn(email);
@@ -371,7 +378,11 @@ describe('real name and display name (L19)', () => {
     const bad = await app.inject({ method: 'POST', url: '/v1/me/names', headers: auth(ama.sessionToken), payload: { displayName: 'ama@mail.com' } });
     expect(bad.json()).toMatchObject({ ok: false, code: 'invalid' });
     const first = await app.inject({ method: 'POST', url: '/v1/me/names', headers: auth(ama.sessionToken), payload: { realName: 'Ama Owusu' } });
-    expect(first.json()).toMatchObject({ ok: true, changed: ['realName'] });
+    expect(first.json()).toMatchObject({ ok: false, code: 'confirmNeeded' });
+    // Changing a real name already set is a critical action (owner, 2026-12-03).
+    await confirmed(ama.sessionToken);
+    const changed = await app.inject({ method: 'POST', url: '/v1/me/names', headers: auth(ama.sessionToken), payload: { realName: 'Ama Owusu' } });
+    expect(changed.json()).toMatchObject({ ok: true, changed: ['realName'] });
     const again = await app.inject({ method: 'POST', url: '/v1/me/names', headers: auth(ama.sessionToken), payload: { realName: 'Ama Boateng' } });
     expect(again.statusCode).toBe(409);
     const nick = await app.inject({ method: 'POST', url: '/v1/me/names', headers: auth(ama.sessionToken), payload: { displayName: 'Sunny' } });
@@ -501,6 +512,9 @@ describe('passkeys and devices (W1.3)', () => {
     const other = devices.find((d: { current: boolean }) => !d.current);
     await app.inject({ method: 'DELETE', url: `/v1/sessions/${other.id}`, headers: auth(a.sessionToken) });
     expect((await app.inject({ url: '/v1/me', headers: auth(b.sessionToken) })).statusCode).toBe(401);
+    // A device signed in under 24 hours ago confirms first, so a new sign-in cannot throw the owner out everywhere.
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/signout-everywhere', headers: auth(a.sessionToken) })).json().code).toBe('confirmNeeded');
+    await confirmed(a.sessionToken);
     const all = (await app.inject({ method: 'POST', url: '/v1/auth/signout-everywhere', headers: auth(a.sessionToken) })).json();
     expect(all.signedOut).toBe(1);
     expect((await app.inject({ url: '/v1/me', headers: auth(a.sessionToken) })).statusCode).toBe(401);

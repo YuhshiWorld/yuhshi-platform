@@ -19,6 +19,7 @@ import { Profile } from './Profile';
 import { NotFound } from './NotFound';
 import { Page } from '../components/Chrome';
 import { Waiting } from '@yuhshi/ui';
+import { onConfirmSetUp } from '../components/Confirm';
 
 // Screens beyond the tab homes load when first opened, so the first screen downloads less (route budget, L16).
 // The Yuhshi and World tabs carry the photo and voice tools, so they load only when opened.
@@ -218,6 +219,12 @@ export function Shell() {
     },
     switchTo: (t) => chooseTab(t),
   };
+
+  // "Set up in Security" from the Confirm it's you sheet.
+  useEffect(() => {
+    onConfirmSetUp(() => setState((old) => open(old, 'settings.security')));
+    return () => onConfirmSetUp(null);
+  }, []);
 
   // Android's back button: one step up the tab's history; at a tab home the system takes over.
   const onHardwareBack = useCallback(() => {

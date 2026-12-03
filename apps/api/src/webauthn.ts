@@ -18,10 +18,12 @@ export interface StoredPasskey {
  * production uses @simplewebauthn/server. User verification (face, fingerprint or PIN) is required.
  */
 export interface WebAuthn {
-  registrationOptions(input: { userId: string; userName: string; displayName: string; exclude: StoredPasskey[] }): Promise<{ challenge: string; options: unknown }>;
-  verifyRegistration(input: { response: unknown; expectedChallenge: string }): Promise<StoredPasskey | null>;
-  authenticationOptions(): Promise<{ challenge: string; options: unknown }>;
-  verifyAuthentication(input: { response: unknown; expectedChallenge: string; passkey: StoredPasskey }): Promise<{ newCounter: number } | null>;
+  /** `securityKey`: a key for the two-step check (2FA), kept on the key itself, never a way in alone. */
+  registrationOptions(input: { userId: string; userName: string; displayName: string; exclude: StoredPasskey[]; securityKey?: boolean }): Promise<{ challenge: string; options: unknown }>;
+  verifyRegistration(input: { response: unknown; expectedChallenge: string; securityKey?: boolean }): Promise<StoredPasskey | null>;
+  /** `allow`: only these credentials (the account's security keys during the two-step check). */
+  authenticationOptions(input?: { allow?: StoredPasskey[] }): Promise<{ challenge: string; options: unknown }>;
+  verifyAuthentication(input: { response: unknown; expectedChallenge: string; passkey: StoredPasskey; securityKey?: boolean }): Promise<{ newCounter: number } | null>;
 }
 
 const b64u = {
@@ -31,7 +33,7 @@ const b64u = {
 
 export function realWebAuthn(config: { rpId: string; rpName: string; origins: string[] }): WebAuthn {
   return {
-    async registrationOptions({ userId, userName, displayName, exclude }) {
+    async registrationOptions({ userId, userName, displayName, exclude, securityKey }) {
       const options = await generateRegistrationOptions({
         rpName: config.rpName,
         rpID: config.rpId,
@@ -40,18 +42,20 @@ export function realWebAuthn(config: { rpId: string; rpName: string; origins: st
         userDisplayName: displayName,
         attestationType: 'none',
         excludeCredentials: exclude.map((p) => ({ id: p.id, transports: p.transports as never })),
-        authenticatorSelection: { residentKey: 'required', userVerification: 'required' },
+        authenticatorSelection: securityKey
+          ? { authenticatorAttachment: 'cross-platform', residentKey: 'discouraged', userVerification: 'preferred' }
+          : { residentKey: 'required', userVerification: 'required' },
       });
       return { challenge: options.challenge, options };
     },
-    async verifyRegistration({ response, expectedChallenge }) {
+    async verifyRegistration({ response, expectedChallenge, securityKey }) {
       try {
         const result = await verifyRegistrationResponse({
           response: response as never,
           expectedChallenge,
           expectedOrigin: config.origins,
           expectedRPID: config.rpId,
-          requireUserVerification: true,
+          requireUserVerification: !securityKey,
         });
         if (!result.verified || !result.registrationInfo) return null;
         const c = result.registrationInfo.credential;
@@ -60,11 +64,16 @@ export function realWebAuthn(config: { rpId: string; rpName: string; origins: st
         return null;
       }
     },
-    async authenticationOptions() {
-      const options = await generateAuthenticationOptions({ rpID: config.rpId, userVerification: 'required', allowCredentials: [] });
+    async authenticationOptions(input) {
+      const allow = input?.allow ?? [];
+      const options = await generateAuthenticationOptions({
+        rpID: config.rpId,
+        userVerification: allow.length ? 'preferred' : 'required',
+        allowCredentials: allow.map((p) => ({ id: p.id, transports: p.transports as never })),
+      });
       return { challenge: options.challenge, options };
     },
-    async verifyAuthentication({ response, expectedChallenge, passkey }) {
+    async verifyAuthentication({ response, expectedChallenge, passkey, securityKey }) {
       try {
         const result = await verifyAuthenticationResponse({
           response: response as never,
@@ -72,7 +81,7 @@ export function realWebAuthn(config: { rpId: string; rpName: string; origins: st
           expectedOrigin: config.origins,
           expectedRPID: config.rpId,
           credential: { id: passkey.id, publicKey: b64u.decode(passkey.publicKey), counter: passkey.counter, transports: passkey.transports as never },
-          requireUserVerification: true,
+          requireUserVerification: !securityKey,
         });
         return result.verified ? { newCounter: result.authenticationInfo.newCounter } : null;
       } catch {

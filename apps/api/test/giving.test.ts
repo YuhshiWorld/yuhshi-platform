@@ -53,6 +53,13 @@ afterEach(async () => {
 });
 
 const auth = (t: string) => ({ authorization: `Bearer ${t}` });
+
+/** "Confirm it's you" for 10 minutes; the ways to confirm are tested in security.test.ts. */
+const confirmed = (token: string) => app.inject({ method: 'POST', url: '/v1/auth/confirm/code/start', headers: auth(token), payload: { channel: 'email' } }).then(async (r) => {
+  const code = mail.last()!.text.match(/\b(\d{6})\b/)![1]!;
+  const done = await app.inject({ method: 'POST', url: '/v1/auth/confirm/code/finish', headers: auth(token), payload: { codeId: r.json().codeId, code } });
+  expect(done.statusCode).toBe(200);
+});
 async function signIn(email: string) {
   await app.inject({ method: 'POST', url: '/v1/auth/email/start', payload: { email } });
   const token = mail.last()!.text.match(/#token=([A-Za-z0-9_-]+)/)![1]!;
@@ -186,6 +193,9 @@ describe('member controls on the server', () => {
     const noPhone = await app.inject({ method: 'POST', url: '/v1/me/giving', headers: auth(kofi.sessionToken), payload: { receiving: true } });
     expect(noPhone.json()).toMatchObject({ code: 'contactsNeeded', field: 'phone' });
     await db.query('UPDATE users SET phone_confirmed_at = $2 WHERE id = $1', [kofi.userId, now.toISOString()]);
+    // Turning gifts on is money: "Confirm it's you" first (owner, 2026-12-03).
+    expect((await app.inject({ method: 'POST', url: '/v1/me/giving', headers: auth(kofi.sessionToken), payload: { receiving: true } })).json().code).toBe('confirmNeeded');
+    await confirmed(kofi.sessionToken);
     const on = (await app.inject({ method: 'POST', url: '/v1/me/giving', headers: auth(kofi.sessionToken), payload: { receiving: true } })).json();
     expect(on.receiving).toBe(true);
     const read = (await app.inject({ url: '/v1/me/giving', headers: auth(kofi.sessionToken) })).json();

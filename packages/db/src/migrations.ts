@@ -799,6 +799,42 @@ export const migrations: Array<{ id: string; sql: string }> = [
       ALTER TABLE recovery_requests ADD COLUMN partner_outcome text CHECK (partner_outcome IN ('match', 'no-match', 'failed'));
     `,
   },
+  {
+    id: '029_two_step',
+    sql: `
+      -- Two-step check, 2FA (Sign-Up and Sign-In Framework; owner, 2026-12-03): an authenticator app (TOTP, the secret
+      -- sealed with the vault key) or a security key (a WebAuthn credential that never signs in alone). A device that
+      -- passed the check is trusted for 30 days by a token kept only as a hash.
+      ALTER TABLE users ADD COLUMN totp_sealed text;
+      ALTER TABLE users ADD COLUMN totp_pending_sealed text;
+      ALTER TABLE users ADD COLUMN totp_on_at timestamptz;
+      ALTER TABLE users ADD COLUMN totp_last_step bigint;
+      ALTER TABLE passkeys ADD COLUMN kind text NOT NULL DEFAULT 'passkey' CHECK (kind IN ('passkey', 'security-key'));
+      ALTER TABLE sign_in_flows ADD COLUMN trust_hash text;
+      CREATE TABLE trusted_devices (
+        id          text        PRIMARY KEY,
+        user_id     text        NOT NULL REFERENCES users (id),
+        token_hash  text        NOT NULL UNIQUE,
+        created_at  timestamptz NOT NULL,
+        expires_at  timestamptz NOT NULL
+      );
+      CREATE INDEX trusted_devices_user ON trusted_devices (user_id);
+      CREATE TABLE two_step_tickets (
+        id           text        PRIMARY KEY,
+        token_hash   text        NOT NULL UNIQUE,
+        user_id      text        NOT NULL REFERENCES users (id),
+        method       text        NOT NULL,
+        is_new       boolean     NOT NULL DEFAULT false,
+        next_path    text,
+        shared       boolean     NOT NULL DEFAULT false,
+        device_name  text,
+        tries        integer     NOT NULL DEFAULT 0,
+        created_at   timestamptz NOT NULL,
+        expires_at   timestamptz NOT NULL,
+        used_at      timestamptz
+      );
+    `,
+  },
 
 ];
 

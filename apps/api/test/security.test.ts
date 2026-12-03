@@ -4,6 +4,7 @@ import { migrate, pgliteDb, type Db } from '@yuhshi/db';
 import { MemoryVault, TestAgeCheckProvider, TestEmailProvider, TestIdentityCheckProvider, TestPaymentsProvider, TestTextMessageProvider } from '@yuhshi/providers';
 import { buildServer } from '../src/server';
 import { passwordProblem, reminderPoints, safeReminder } from '../src/sign-in';
+import { base32, fromBase32, otpauthUri, stepOf, totpAt, totpStep } from '../src/two-step';
 import type { WebAuthn } from '../src/webauthn';
 
 const fakeWebAuthn: WebAuthn = {
@@ -195,9 +196,9 @@ describe("Confirm it's you", () => {
     const h = auth(ama.sessionToken);
     expect((await app.inject({ method: 'PUT', url: '/v1/me/password', headers: h, payload: { password: 'a whole new phrase for yuhshi' } })).json().code).toBe('confirmNeeded');
     expect((await app.inject({ method: 'POST', url: '/v1/me/recovery-codes', headers: h })).json().code).toBe('confirmNeeded');
-    // Code by email works as well as the password.
-    const c = (await app.inject({ method: 'POST', url: '/v1/auth/confirm/code/start', headers: h, payload: { channel: 'email' } })).json();
-    expect((await app.inject({ method: 'POST', url: '/v1/auth/confirm/code/finish', headers: h, payload: { codeId: c.codeId, code: lastCode(mail.last()!.text) } })).statusCode).toBe(200);
+    // Decision (a): an email or text code confirms only while none of passkey, password and 2FA is set up.
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/confirm/code/start', headers: h, payload: { channel: 'email' } })).statusCode).toBe(403);
+    expect((await confirmWithPassword(ama.sessionToken)).statusCode).toBe(200);
     expect((await app.inject({ method: 'PUT', url: '/v1/me/password', headers: h, payload: { password: 'a whole new phrase for yuhshi' } })).statusCode).toBe(200);
     // It lasts 10 minutes.
     later(0.2);
@@ -390,5 +391,152 @@ describe('Settings › Security checkup', () => {
     expect(sec).toMatchObject({ email: { masked: 'a***@e***.com' }, phone: { last2: '67' }, password: { set: true }, recoveryCodes: { set: true, backupLeft: 10 }, moneyReady: true, signupComplete: true });
     expect(sec.recentSignIns[0]).toMatchObject({ current: true, method: 'email-code' });
     expect(JSON.stringify(sec)).not.toContain('8031234567');
+  });
+});
+
+describe('the two-step check, 2FA (owner, 2026-12-03)', () => {
+  const codeNow = (secret: string) => totpAt(secret, stepOf(clock));
+  const passwordSignIn = (body: Record<string, unknown> = {}) =>
+    app.inject({ method: 'POST', url: '/v1/auth/password', payload: { identifier: 'ama.m', password: STRONG, ...body } }).then((r) => r.json());
+
+  async function withApp() {
+    const ama = await signUp('ama@example.com', 'ama.m');
+    const h = auth(ama.sessionToken);
+    // Setting it up is a critical action.
+    expect((await app.inject({ method: 'POST', url: '/v1/me/two-step/app/start', headers: h })).json().code).toBe('confirmNeeded');
+    await confirmWithPassword(ama.sessionToken);
+    const start = (await app.inject({ method: 'POST', url: '/v1/me/two-step/app/start', headers: h })).json();
+    // The app shows the username, never a real name or an email.
+    expect(start.uri).toBe(otpauthUri(start.secret, '@ama.m'));
+    expect(start.uri).not.toContain('example.com');
+    expect((await app.inject({ method: 'POST', url: '/v1/me/two-step/app/finish', headers: h, payload: { code: '000000' } })).json().field).toBe('code');
+    expect((await app.inject({ method: 'POST', url: '/v1/me/two-step/app/finish', headers: h, payload: { code: codeNow(start.secret) } })).statusCode).toBe(200);
+    return { ...ama, secret: start.secret as string };
+  }
+
+  it('follows RFC 6238 (the SHA-1 test vectors) and allows one step of clock drift, never a replay', () => {
+    const secret = base32(new TextEncoder().encode('12345678901234567890'));
+    expect(new TextDecoder().decode(fromBase32(secret))).toBe('12345678901234567890');
+    expect(totpAt(secret, Math.floor(59 / 30), 8)).toBe('94287082');
+    expect(totpAt(secret, Math.floor(1111111109 / 30), 8)).toBe('07081804');
+    expect(totpAt(secret, Math.floor(20000000000 / 30), 8)).toBe('65353130');
+    const at = new Date(1111111109_000);
+    const step = Math.floor(1111111109 / 30);
+    expect(totpStep(secret, totpAt(secret, step - 1), at, null)).toBe(step - 1);
+    expect(totpStep(secret, totpAt(secret, step - 2), at, null)).toBeNull();
+    expect(totpStep(secret, totpAt(secret, step), at, step)).toBeNull();
+  });
+
+  it('asks for it at sign-in, then trusts the device for 30 days, never on a shared phone', async () => {
+    const ama = await withApp();
+    expect((await app.inject({ url: '/v1/me/security', headers: auth(ama.sessionToken) })).json()).toMatchObject({ twoStep: { app: true, keys: 0 } });
+    // The password alone gives a ticket, never a session.
+    const first = await passwordSignIn();
+    expect(first.sessionToken).toBeUndefined();
+    expect(first.twoStep).toMatchObject({ app: true, keys: false });
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: first.twoStep.ticket, code: '123456' } })).json().field).toBe('code');
+    later(0.01);
+    const done = (await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: first.twoStep.ticket, code: codeNow(ama.secret) } })).json();
+    expect(done.sessionToken).toBeTruthy();
+    expect(done.trust).toBeTruthy();
+    // The same ticket cannot be used twice.
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: first.twoStep.ticket, code: codeNow(ama.secret) } })).statusCode).toBe(422);
+    // The trusted device signs in with the password alone, for 30 days.
+    expect((await passwordSignIn({ trust: done.trust })).sessionToken).toBeTruthy();
+    later(24 * 31);
+    expect((await passwordSignIn({ trust: done.trust })).twoStep).toBeTruthy();
+    // A shared phone is never trusted.
+    const shared = await passwordSignIn({ shared: true });
+    later(0.01);
+    const sharedDone = (await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: shared.twoStep.ticket, code: codeNow(ama.secret) } })).json();
+    expect(sharedDone.sessionToken).toBeTruthy();
+    expect(sharedDone.trust).toBeNull();
+  });
+
+  it('takes a backup code once, and ends the sign-in after 5 wrong tries', async () => {
+    const ama = await withApp();
+    const t = (await passwordSignIn()).twoStep.ticket;
+    const backup = ama.codes.backupCodes[0]!;
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: t, code: backup } })).json().sessionToken).toBeTruthy();
+    const t2 = (await passwordSignIn()).twoStep.ticket;
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: t2, code: backup } })).json().field).toBe('code');
+    for (let i = 0; i < 3; i++) await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: t2, code: '111111' } });
+    const fifth = await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: t2, code: '111111' } });
+    expect(fifth.json().message).toMatch(/expired/);
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: t2, code: codeNow(ama.secret) } })).json().message).toMatch(/expired/);
+    // A ticket lasts 10 minutes.
+    const t3 = (await passwordSignIn()).twoStep.ticket;
+    later(0.2);
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: t3, code: codeNow(ama.secret) } })).json().message).toMatch(/expired/);
+  });
+
+  it('guards every way in: email and phone codes and the email link too', async () => {
+    await withApp();
+    const start = (await app.inject({ method: 'POST', url: '/v1/auth/code/start', payload: { channel: 'email', to: 'ama@example.com' } })).json();
+    const byCode = (await app.inject({ method: 'POST', url: '/v1/auth/code/finish', payload: { codeId: start.codeId, code: lastCode(mail.last()!.text) } })).json();
+    expect(byCode.sessionToken).toBeUndefined();
+    expect(byCode.twoStep.ticket).toBeTruthy();
+    await app.inject({ method: 'POST', url: '/v1/auth/email/start', payload: { email: 'ama@example.com' } });
+    const token = mail.last()!.text.match(/#token=([A-Za-z0-9_-]+)/)![1]!;
+    const byLink = (await app.inject({ method: 'POST', url: '/v1/auth/email/finish', payload: { token } })).json();
+    expect(byLink.sessionToken).toBeUndefined();
+    expect(byLink.twoStep.ticket).toBeTruthy();
+  });
+
+  it('adds a security key that completes the check but never signs in alone', async () => {
+    const ama = await signUp('ama@example.com', 'ama.m');
+    const h = auth(ama.sessionToken);
+    await confirmWithPassword(ama.sessionToken);
+    const o = (await app.inject({ method: 'POST', url: '/v1/me/two-step/key/options', headers: h })).json();
+    expect((await app.inject({ method: 'POST', url: '/v1/me/two-step/key/finish', headers: h, payload: { challengeId: o.challengeId, response: { id: 'key-1', challenge: o.options.challenge }, name: 'Blue key' } })).statusCode).toBe(200);
+    const listed = (await app.inject({ url: '/v1/me/two-step', headers: h })).json();
+    expect(listed.keys).toHaveLength(1);
+    expect(listed.app.on).toBe(false);
+    // Not a passkey: not in the passkey list, and not a way in on its own.
+    expect((await app.inject({ url: '/v1/passkeys', headers: h })).json().passkeys).toHaveLength(0);
+    const p = (await app.inject({ method: 'POST', url: '/v1/auth/passkey/options' })).json();
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/passkey/finish', payload: { challengeId: p.challengeId, response: { id: 'key-1', challenge: p.options.challenge } } })).statusCode).toBe(401);
+    // With the password, the key finishes the sign-in.
+    const t = (await passwordSignIn()).twoStep;
+    expect(t).toMatchObject({ app: false, keys: true });
+    const ko = (await app.inject({ method: 'POST', url: '/v1/auth/two-step/key/options', payload: { ticket: t.ticket } })).json();
+    const done = (await app.inject({ method: 'POST', url: '/v1/auth/two-step/key/finish', payload: { ticket: t.ticket, challengeId: ko.challengeId, response: { id: 'key-1', challenge: ko.options.challenge } } })).json();
+    expect(done.sessionToken).toBeTruthy();
+  });
+
+  it('is one of the three ways to confirm it\'s you, and removing it forgets trusted devices', async () => {
+    const ama = await withApp();
+    const h = auth(ama.sessionToken);
+    later(0.2);
+    later(0.01);
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/confirm/two-step', headers: h, payload: { code: '000000' } })).json().field).toBe('code');
+    expect((await app.inject({ method: 'POST', url: '/v1/auth/confirm/two-step', headers: h, payload: { code: codeNow(ama.secret) } })).statusCode).toBe(200);
+    const t = (await passwordSignIn()).twoStep.ticket;
+    later(0.01);
+    const trust = (await app.inject({ method: 'POST', url: '/v1/auth/two-step', payload: { ticket: t, code: codeNow(ama.secret) } })).json().trust;
+    expect((await app.inject({ method: 'DELETE', url: '/v1/me/two-step/app', headers: h })).statusCode).toBe(200);
+    expect(await db.query('SELECT 1 FROM trusted_devices')).toHaveLength(0);
+    expect((await passwordSignIn({ trust })).sessionToken).toBeTruthy();
+    expect((await app.inject({ url: '/v1/me/security', headers: h })).json().fixes).toContain('add-two-step');
+  });
+
+  it('asks "Confirm it\'s you" before every critical action', async () => {
+    const ama = await signUp('ama@example.com', 'ama.m', '+27821234567');
+    const h = auth(ama.sessionToken);
+    await app.inject({ method: 'POST', url: '/v1/age/check/start', headers: h });
+    const critical: Array<[string, string, Record<string, unknown>?]> = [
+      ['PUT', '/v1/me/password', { password: 'a whole new phrase for yuhshi' }],
+      ['POST', '/v1/me/recovery-codes'],
+      ['POST', '/v1/me/two-step/app/start'],
+      ['DELETE', '/v1/me/two-step/app'],
+      ['POST', '/v1/me/two-step/key/options'],
+      ['DELETE', '/v1/me/two-step/key/key-1'],
+      ['POST', '/v1/me/names', { realName: 'Ama Owusu' }],
+      ['POST', '/v1/auth/signout-everywhere'],
+    ];
+    for (const [method, url, payload] of critical) {
+      const res = await app.inject({ method: method as 'POST', url, headers: h, ...(payload ? { payload } : {}) });
+      expect([url, res.json().code]).toEqual([url, 'confirmNeeded']);
+    }
   });
 });

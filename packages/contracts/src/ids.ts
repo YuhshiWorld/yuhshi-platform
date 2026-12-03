@@ -39,6 +39,10 @@ export const idPrefixes = {
   code: 'cod',
   /** A request to get back into an account. */
   recovery: 'rcv',
+  /** A sign-in waiting for the two-step check (2FA). */
+  twoStep: 'tsk',
+  /** A device trusted after the two-step check, for 30 days. */
+  trustedDevice: 'tdv',
 } as const;
 
 export type IdKind = keyof typeof idPrefixes;

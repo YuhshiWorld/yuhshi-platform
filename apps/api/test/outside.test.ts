@@ -166,6 +166,19 @@ describe('outside sign-in (L17)', () => {
     expect(sessionFrom(again.res)).not.toBe(sessionFrom(first.res));
   });
 
+  it('comes back to the two-step check with a ticket, never a session, once 2FA is on', async () => {
+    await switchOn('google');
+    const first = await startAndReturn('google', { sub: 'g-2', email: 'kofi@example.com', email_verified: true });
+    const userId = (await db.query<{ id: string }>('SELECT id FROM users'))[0]!.id;
+    await db.query("UPDATE users SET totp_sealed = 'x', totp_on_at = now() WHERE id = $1", [userId]);
+    const again = await startAndReturn('google', { sub: 'g-2', email: 'kofi@example.com', email_verified: true });
+    expect(sessionFrom(first.res)).toBeTruthy();
+    expect(sessionFrom(again.res)).toBeUndefined();
+    const back = location(again.res);
+    expect(back.pathname).toBe('/signin');
+    expect(back.search).toBe('');
+    expect(back.hash).toMatch(/^#twostep=[A-Za-z0-9_-]+&app=1&keys=0$/);
+  });
   it('never joins an existing account by email automatically', async () => {
     await app.inject({ method: 'POST', url: '/v1/auth/email/start', payload: { email: 'ama@example.com' } });
     const token = mail.last()!.text.match(/#token=([A-Za-z0-9_-]+)/)![1]!;

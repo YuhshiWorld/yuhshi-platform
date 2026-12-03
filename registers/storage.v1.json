@@ -563,6 +563,35 @@
     "app.yuhshi.com"
    ],
    "sharedDevice": "cleared at sign-out"
+  },
+  {
+   "name": "yuh_trusted_device",
+   "where": "local-storage",
+   "platforms": [
+    "web",
+    "android",
+    "ios",
+    "lite"
+   ],
+   "owner": "identity",
+   "kind": "essential",
+   "purpose": {
+    "en": "Remembers that this device passed your two-step check (2FA), so you are not asked again here for 30 days. It is a random number that means nothing anywhere else. Never kept on a shared phone."
+   },
+   "keepsFor": "30 days",
+   "sizeBudget": 64,
+   "sizeBudgetLite": 64,
+   "clearedWhen": [
+    "expiry",
+    "clear-my-settings",
+    "two-step-removed",
+    "recovery"
+   ],
+   "synced": "device",
+   "hosts": [
+    "app.yuhshi.com"
+   ],
+   "sharedDevice": "never kept on a shared phone"
   }
  ],
  "changes": [
@@ -658,6 +687,15 @@
    ],
    "change": {
     "en": "Added: a request to get back into your account, kept while you wait so you can finish it on this device."
+   }
+  },
+  {
+   "date": "2026-12-03",
+   "items": [
+    "yuh_trusted_device"
+   ],
+   "change": {
+    "en": "Added: a note that this device passed your two-step check (2FA), so you are not asked again here for 30 days. Never kept on a shared phone, and forgotten when you remove 2FA or recover your account."
    }
   }
  ],

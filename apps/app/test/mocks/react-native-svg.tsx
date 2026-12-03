@@ -13,3 +13,15 @@ export function SvgXml({ xml, color, width, height }: { xml: string; color?: str
     />
   );
 }
+
+// The QR code draws squares with Svg and Rect: plain SVG elements in tests.
+export default function Svg({ children, width, height, viewBox, ...rest }: { children?: React.ReactNode; width?: number; height?: number; viewBox?: string; [k: string]: unknown }) {
+  return (
+    <svg data-testid="svg" width={width} height={height} viewBox={viewBox} aria-label={rest.accessibilityLabel as string | undefined}>
+      {children}
+    </svg>
+  );
+}
+export function Rect(props: { x?: number; y?: number; width?: number; height?: number; fill?: string }) {
+  return <rect x={props.x} y={props.y} width={props.width} height={props.height} fill={props.fill} />;
+}

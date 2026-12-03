@@ -15,6 +15,7 @@ import { namesModule } from './modules/names';
 import { connectionsModule } from './modules/connections';
 import { passkeysModule } from './modules/passkeys';
 import { securityModule } from './modules/security';
+import { twoStepModule } from './modules/two-step';
 import { recoveryModule } from './modules/recovery';
 import { TextUnavailable } from './modules/security';
 import { outsideModule } from './modules/outside';
@@ -130,6 +131,7 @@ export async function buildServer(opts: AppOptions): Promise<FastifyInstance> {
   await app.register(identityModule(ctx));
   await app.register(passkeysModule(ctx));
   await app.register(securityModule(ctx));
+  await app.register(twoStepModule(ctx));
   await app.register(recoveryModule(ctx));
   await app.register(outsideModule(ctx));
   await app.register(mediaModule(ctx));

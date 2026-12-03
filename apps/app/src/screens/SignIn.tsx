@@ -30,6 +30,7 @@ type Step =
   | { kind: 'language' }
   | { kind: 'help' }
   | { kind: 'legal' }
+  | { kind: 'two-step'; ticket: string; app: boolean; keys: boolean; way: string }
   | { kind: 'finishing' };
 type Notice = { tone: 'info' | 'warning' | 'error' | 'success'; text: string } | null;
 
@@ -39,7 +40,18 @@ const OUTSIDE_KEYS: Record<string, WordKey> = { google: 'signIn.withGoogle', mic
 export const SIGNIN_MAX = 440;
 const POLL_MS = 2000;
 
-export type SignedInData = { userId: string; sessionToken?: string; next?: string | null; shared?: boolean; isNew?: boolean; signupComplete?: boolean };
+export type SignedInData = {
+  userId: string;
+  sessionToken?: string;
+  next?: string | null;
+  shared?: boolean;
+  isNew?: boolean;
+  signupComplete?: boolean;
+  /** The two-step check (2FA) comes first: no session yet, only a ticket for it. */
+  twoStep?: { ticket: string; app: boolean; keys: boolean };
+  /** This device passed the check: not asked again here for 30 days (never on a shared phone). */
+  trust?: string | null;
+};
 
 export function SignIn() {
   const app = useApp();
@@ -72,6 +84,9 @@ export function SignIn() {
     }
   }, [platform]);
 
+  // The note that this device passed the two-step check (2FA). Never sent from a shared phone.
+  const trust = () => (shared ? undefined : (platform.prefs.get('yuh_trusted_device') ?? undefined));
+
   const reset = (next: Step = { kind: 'choose' }) => {
     setFieldError(undefined);
     setCode('');
@@ -79,6 +94,11 @@ export function SignIn() {
   };
 
   async function finish(data: SignedInData, way: string) {
+    if (data.twoStep) {
+      setNotice(null);
+      return reset({ kind: 'two-step', ...data.twoStep, way });
+    }
+    if (data.trust && !data.shared && !shared) platform.prefs.set('yuh_trusted_device', data.trust);
     if (!data.shared && !shared) app.rememberSignIn(way);
     const next = data.next ?? returnTo.current;
     // A new account continues with the sign-up steps; they open on their own once signed in.
@@ -88,6 +108,7 @@ export function SignIn() {
 
   const titles: Partial<Record<Step['kind'], WordKey>> = {
     code: 'code.title',
+    'two-step': 'twoStep.title',
     password: 'password.signInTitle',
     username: 'signIn.withUsername',
     device: 'device.title',
@@ -114,12 +135,13 @@ export function SignIn() {
       setNotice({ tone: result === 'connected' || result === 'confirm-email' ? 'info' : 'warning', text: w.t(known) });
     }
     if (arrivedAt.current.startsWith('/recover')) return setStep({ kind: 'recover' });
+    if (hash.twostep) return setStep({ kind: 'two-step', ticket: hash.twostep, app: hash.app === '1', keys: hash.keys === '1', way: 'outside' });
     const token = hash.token ?? hash.confirm;
     if (!token) return;
     setStep({ kind: 'finishing' });
     void (async () => {
       const path = hash.token ? '/v1/auth/email/finish' : '/v1/auth/outside/confirm';
-      const res = await session.api.post<SignedInData>(path, { token, deviceName: platform.deviceName(), cookie: platform.kind === 'web' });
+      const res = await session.api.post<SignedInData>(path, { token, deviceName: platform.deviceName(), cookie: platform.kind === 'web', trust: trust() });
       if (res.ok) return finish(res.data, 'email');
       setStep({ kind: 'choose' });
       setNotice({ tone: 'warning', text: res.kind === 'offline' ? w.t('signIn.needsConnection') : w.t('signIn.linkExpired') });
@@ -203,7 +225,7 @@ export function SignIn() {
     if (code.replace(/\D/g, '').length !== 6) return setFieldError(w.t('code.sixDigits'));
     setFieldError(undefined);
     setBusy('finish');
-    const res = await session.api.post<SignedInData>('/v1/auth/code/finish', { codeId: step.codeId, code, deviceName: platform.deviceName(), cookie: platform.kind === 'web', shared });
+    const res = await session.api.post<SignedInData>('/v1/auth/code/finish', { codeId: step.codeId, code, deviceName: platform.deviceName(), cookie: platform.kind === 'web', shared, trust: trust() });
     setBusy(null);
     if (res.ok) return finish(res.data, step.viaUsername ? 'username' : step.channel);
     // The app's own words, so the message is in the person's language (the API answers in English).
@@ -215,12 +237,48 @@ export function SignIn() {
     if (!identifier.trim() || !password) return setFieldError(w.t('password.bothNeeded'));
     setFieldError(undefined);
     setBusy('password');
-    const res = await session.api.post<SignedInData>('/v1/auth/password', { identifier, password, deviceName: platform.deviceName(), cookie: platform.kind === 'web', shared });
+    const res = await session.api.post<SignedInData>('/v1/auth/password', { identifier, password, deviceName: platform.deviceName(), cookie: platform.kind === 'web', shared, trust: trust() });
     setBusy(null);
     if (res.ok) return finish(res.data, 'password');
     setPassword('');
     if (res.kind === 'signed-out') return setFieldError(w.t('password.noMatch'));
     failed(res);
+  }
+
+  /** The two-step check (2FA): a code from the authenticator app, or a backup code. */
+  async function finishTwoStep() {
+    if (step.kind !== 'two-step') return;
+    if (code.replace(/[\s-]/g, '').length < 6) return setFieldError(w.t('twoStep.codeMissing'));
+    setFieldError(undefined);
+    setBusy('two-step');
+    const res = await session.api.post<SignedInData>('/v1/auth/two-step', { ticket: step.ticket, code, cookie: platform.kind === 'web' });
+    setBusy(null);
+    if (res.ok) return finish(res.data, step.way);
+    if (res.field === 'code') return setFieldError(w.t('twoStep.wrong'));
+    if (res.code === 'invalid') {
+      reset();
+      return setNotice({ tone: 'warning', text: w.t('twoStep.expired') });
+    }
+    failed(res);
+  }
+
+  async function twoStepKey() {
+    if (step.kind !== 'two-step') return;
+    setBusy('security-key');
+    setNotice(null);
+    try {
+      const o = await session.api.post<{ challengeId: string; options: Parameters<typeof requestOptionsFromJSON>[0] }>('/v1/auth/two-step/key/options', { ticket: step.ticket });
+      if (!o.ok) return failed(o);
+      const cred = (await navigator.credentials.get({ publicKey: requestOptionsFromJSON(o.data.options) })) as PublicKeyCredential | null;
+      if (!cred) throw new Error('cancelled');
+      const res = await session.api.post<SignedInData>('/v1/auth/two-step/key/finish', { ticket: step.ticket, challengeId: o.data.challengeId, response: assertionToJSON(cred), cookie: platform.kind === 'web' });
+      if (res.ok) return finish(res.data, step.way);
+      failed(res);
+    } catch {
+      setNotice({ tone: 'warning', text: w.t('twoStep.keyCancelled') });
+    } finally {
+      setBusy(null);
+    }
   }
 
   async function startDevice(mode: 'other' | 'qr') {
@@ -254,7 +312,7 @@ export function SignIn() {
 
   async function outsideStart(p: string) {
     setBusy(p);
-    const res = await session.api.post<{ url: string }>(`/v1/auth/outside/${p}/start`, { deviceName: platform.deviceName(), shared, ...(country ? { country } : {}) });
+    const res = await session.api.post<{ url: string }>(`/v1/auth/outside/${p}/start`, { deviceName: platform.deviceName(), shared, trust: trust(), ...(country ? { country } : {}) });
     if (res.ok) {
       if (!shared) app.rememberSignIn(p);
       return platform.location.open(res.data.url);
@@ -328,6 +386,38 @@ export function SignIn() {
         <TopBar title={w.t('recover.title')} back={back} />
         <Recover shared={shared} onSignedIn={(d) => void finish(d, 'recovery')} onOtherDevice={() => reset({ kind: 'device', mode: 'other' })} />
       </View>
+    );
+  }
+
+  if (step.kind === 'two-step') {
+    const keyHere = step.keys && platform.kind === 'web' && passkeysSupported();
+    const keyButton = (
+      <Button fullWidth icon="lock" variant={step.app ? 'secondary' : 'primary'} label={w.t('twoStep.useKey')} loading={busy === 'security-key'} disabled={offline} onPress={() => void twoStepKey()} testID="two-step-key" />
+    );
+    return stepPage(
+      w.t('twoStep.title'),
+      'signin-two-step',
+      <>
+        <Text variant="body.primary">{w.t(step.app ? 'twoStep.bodyApp' : 'twoStep.bodyKey')}</Text>
+        {/* With only a key, the key leads and a backup code is the fallback; with the app, the code leads. */}
+        {keyHere && !step.app ? keyButton : null}
+        <TextField
+          label={w.t(step.app ? 'twoStep.codeLabel' : 'twoStep.backupLabel')}
+          hint={w.t(step.app ? 'twoStep.codeHint' : 'twoStep.backupHint')}
+          error={fieldError}
+          value={code}
+          onChangeText={setCode}
+          autoComplete="one-time-code"
+          autoCapitalize="characters"
+          maxLength={24}
+          onSubmitEditing={() => void finishTwoStep()}
+          testID="two-step-code"
+        />
+        <Button fullWidth variant={step.app || !keyHere ? 'primary' : 'secondary'} label={w.t('code.continue')} loading={busy === 'two-step'} disabled={offline} onPress={() => void finishTwoStep()} testID="two-step-continue" />
+        {keyHere && step.app ? keyButton : null}
+        {shared ? null : <Text variant="body.secondary" tone="secondary">{w.t('twoStep.trustNote')}</Text>}
+        <Button fullWidth variant="ghost" label={w.t('recover.cantSignIn')} onPress={() => reset({ kind: 'recover' })} testID="two-step-recover" />
+      </>,
     );
   }
 

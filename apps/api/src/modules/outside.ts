@@ -10,6 +10,7 @@ import { seal, unseal } from '../seal';
 import { fail, type AppContext } from '../server';
 import { requireConfirmed, requireNotRestricted } from '../sign-in';
 import { hasOtherStrongWay } from './security';
+import { openTicket, twoStepNeeded } from '../two-step';
 import { safeNext } from './identity';
 
 const FLOW_MINUTES = 10;
@@ -120,7 +121,7 @@ export function outsideModule(ctx: AppContext) {
     });
   }
 
-  async function startFlow(p: OutsideProvider, intent: 'signin' | 'link', userId: string | null, next: string | null, deviceName: string | null, shared = false) {
+  async function startFlow(p: OutsideProvider, intent: 'signin' | 'link', userId: string | null, next: string | null, deviceName: string | null, shared = false, trust: unknown = null) {
     const c = await creds(p);
     if (!c) return null;
     const now = ctx.now();
@@ -128,9 +129,9 @@ export function outsideModule(ctx: AppContext) {
     const nonce = randomToken();
     const verifier = randomToken(48);
     await ctx.db.query(
-      `INSERT INTO sign_in_flows (id, provider, intent, user_id, state_hash, nonce, code_verifier, next_path, device_name, created_at, expires_at, shared)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
-      [newId('signInFlow', now.getTime()), p, intent, userId, hashToken(state), nonce, verifier, next, deviceName, now.toISOString(), new Date(now.getTime() + FLOW_MINUTES * 60 * 1000).toISOString(), shared],
+      `INSERT INTO sign_in_flows (id, provider, intent, user_id, state_hash, nonce, code_verifier, next_path, device_name, created_at, expires_at, shared, trust_hash)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+      [newId('signInFlow', now.getTime()), p, intent, userId, hashToken(state), nonce, verifier, next, deviceName, now.toISOString(), new Date(now.getTime() + FLOW_MINUTES * 60 * 1000).toISOString(), shared, typeof trust === 'string' && trust ? hashToken(trust) : null],
     );
     return authorizeUrl(p, c, { state, nonce, verifier, redirectUri: redirectUri(p) });
   }
@@ -155,7 +156,7 @@ export function outsideModule(ctx: AppContext) {
       const p = req.params.provider;
       const country = typeof req.body?.country === 'string' && /^[A-Za-z]{2}$/.test(req.body.country) ? req.body.country.toUpperCase() : null;
       if (!isProvider(p) || !(await availableIn(p, country))) return fail(reply, 'notFound', OUTSIDE_RESULTS['not-available']);
-      const url = await startFlow(p, 'signin', null, safeNext(req.body?.next), cleanDeviceName(req.body?.deviceName), req.body?.shared === true);
+      const url = await startFlow(p, 'signin', null, safeNext(req.body?.next), cleanDeviceName(req.body?.deviceName), req.body?.shared === true, (req.body as { trust?: unknown } | undefined)?.trust);
       if (!url) return fail(reply, 'notFound', OUTSIDE_RESULTS['not-available']);
       return reply.send({ ok: true, url });
     });
@@ -176,9 +177,9 @@ export function outsideModule(ctx: AppContext) {
       const now = ctx.now();
       const state = typeof params.state === 'string' ? params.state : '';
       const flow = (
-        await ctx.db.query<{ id: string; intent: 'signin' | 'link'; user_id: string | null; nonce: string; code_verifier: string; next_path: string | null; device_name: string | null; shared: boolean }>(
+        await ctx.db.query<{ id: string; intent: 'signin' | 'link'; user_id: string | null; nonce: string; code_verifier: string; next_path: string | null; device_name: string | null; shared: boolean; trust_hash: string | null }>(
           `UPDATE sign_in_flows SET used_at = $3 WHERE state_hash = $1 AND provider = $2 AND used_at IS NULL AND expires_at > $3
-           RETURNING id, intent, user_id, nonce, code_verifier, next_path, device_name, shared`,
+           RETURNING id, intent, user_id, nonce, code_verifier, next_path, device_name, shared, trust_hash`,
           [hashToken(state), p, now.toISOString()],
         )
       )[0];
@@ -258,6 +259,14 @@ export function outsideModule(ctx: AppContext) {
           new Date(now.getTime() + PREFILL_MINUTES * 60 * 1000).toISOString(),
         ]);
       }
+      // The two-step check (2FA): the browser comes back to sign-in holding only a ticket for it.
+      const ways = isNew ? null : await twoStepNeeded(ctx.db, now, { userId, method: p, trustHash: flow.trust_hash });
+      if (ways) {
+        const ticket = await openTicket(ctx.db, now, { userId, method: p, next: flow.next_path, shared: flow.shared === true, deviceName: flow.device_name });
+        const url = new URL('/signin', appOrigin);
+        url.hash = `twostep=${ticket}&app=${ways.app ? 1 : 0}&keys=${ways.keys > 0 ? 1 : 0}`;
+        return reply.redirect(url.toString(), 303);
+      }
       const created = await createSession(ctx.db, { userId, method: p, deviceName: flow.device_name, now, shared: flow.shared === true });
       reply.header('set-cookie', sessionCookie(created.token, flow.shared === true));
       return go(reply, isNew ? '/welcome' : (flow.next_path ?? '/'));
@@ -293,10 +302,13 @@ export function outsideModule(ctx: AppContext) {
           await linked(tx, userId, row.provider, row.subject, now, null, true);
           connected = true;
         }
+        const ways = connected ? null : await twoStepNeeded(tx, now, { userId, method: 'email-link', trust: (req.body as { trust?: unknown } | undefined)?.trust });
+        if (ways) return { twoStep: { ticket: await openTicket(tx, now, { userId, method: 'email-link', next: row.next_path, shared: req.body?.shared === true, deviceName: cleanDeviceName(req.body?.deviceName) }), app: ways.app, keys: ways.keys > 0 } };
         const created = await createSession(tx, { userId, method: 'email-link', deviceName: cleanDeviceName(req.body?.deviceName), now, shared: req.body?.shared === true });
         return { userId, sessionToken: created.token, sessionId: created.sessionId, isNew: connected, connected, next: row.next_path, provider: row.provider, alreadyHadAccount: !!owner };
       });
       if (!result) return fail(reply, 'invalid', 'This link has expired or was already used. Start again.');
+      if ('twoStep' in result) return reply.send({ ok: true, twoStep: result.twoStep });
       if (req.body?.cookie === true) reply.header('set-cookie', sessionCookie(result.sessionToken, req.body?.shared === true));
       const message = result.alreadyHadAccount ? `You already had a Yuhshi account with this email, so you are signed in to it. Connect ${label(result.provider).replace('Continue with ', '')} from Security in Settings if you want.` : undefined;
       return reply.send({ ok: true, ...result, ...(message ? { message } : {}) });
